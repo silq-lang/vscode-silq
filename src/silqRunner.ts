@@ -5,17 +5,28 @@ import * as cp from 'child_process';
 import ChildProcess = cp.ChildProcess;
 
 import * as vscode from 'vscode';
+import { getSilqBinaryPath } from './silqBinary';
 import { stringify } from 'querystring';
 import { AssertionError } from 'assert';
 
 const outputChannel = vscode.window.createOutputChannel("Silq");
 export default class SilqRunner{
+    // Asked (not cached) before each check: when `silq --lsp` is running it owns
+    // type-check diagnostics and this class limits itself to run/trace. If the
+    // server later dies, checking resumes here instead of stopping silently.
+    constructor(private serverOwnsDiagnostics: () => boolean = () => false){}
+
+    // Drop diagnostics this class published before the server took over, so the
+    // same errors are not reported by both.
+    public clearDiagnostics(){
+        this.diagnosticCollection.clear();
+    }
     private diagnosticCollection!: vscode.DiagnosticCollection;
     private outputChannel!: vscode.OutputChannel;
     private historyEnabled=false;
     private historyChannel:vscode.OutputChannel|undefined=undefined;
     private disableAutoRun=0;
-    activate(subscriptions: { dispose(): any; }[]) {
+    activate(subscriptions: { dispose(): any; }[], initialCheck: boolean = true) {
         subscriptions.push(this);
         this.diagnosticCollection = vscode.languages.createDiagnosticCollection();
         vscode.workspace.onDidOpenTextDocument(this.checkAll, this, subscriptions);
@@ -45,7 +56,15 @@ export default class SilqRunner{
         };
         vscode.commands.registerCommand("silq.run",getRunCommand(false));
         vscode.commands.registerCommand("silq.trace",getRunCommand(true));
-        // type check all open documents
+        // type check all open documents, unless the caller is about to find out
+        // whether the language server will take that over - checking here would
+        // spawn a compiler per open file only to discard the results (and pop an
+        // error per file when the binary cannot run).
+        if(initialCheck) this.checkAll();
+    }
+    // Run the check the constructor deferred, once we know the server is not
+    // going to do it.
+    public checkAllNow(){
         this.checkAll();
     }
     private checkAll(changed?: vscode.TextDocument|undefined){
@@ -63,7 +82,7 @@ export default class SilqRunner{
         }
         vscode.workspace.textDocuments.forEach((textDocument: vscode.TextDocument)=>{
             if(changed && autoRun && textDocument.uri.toString() == changed.uri.toString()) return this.run(textDocument);
-            else return this.check(textDocument);
+            else if(!this.serverOwnsDiagnostics()) return this.check(textDocument);
         }, this);
     }
     private check(textDocument: vscode.TextDocument){
@@ -84,17 +103,7 @@ export default class SilqRunner{
         console.error(msg);
     }
     private getBinaryPath():string|undefined{
-        let result=vscode.workspace.getConfiguration("silq").get<string>("binaryPath");
-        if(result!==null&&result!==""&&result!=="null") return result;
-        let extension = vscode.extensions.getExtension("eth-sri.vscode-silq");
-        if(extension === undefined) return undefined;
-        let file="silq";
-        switch(process.platform){
-            case "darwin": file="silq-osx"; break;
-            case "win32": file="silq.exe"; break;
-            default: break;
-        }
-        return path.join(extension.extensionPath,"bin",file);
+        return getSilqBinaryPath();
     }
     childProcess: cp.ChildProcess|undefined = undefined;
     private trySpawn(command: string, args: string[], options: cp.SpawnOptions):cp.ChildProcess|undefined{
@@ -126,7 +135,7 @@ export default class SilqRunner{
     private perform(textDocument: vscode.TextDocument, doRun: boolean, doTrace: boolean){
         if(textDocument.languageId !== 'silq') return;
         let executable = this.getBinaryPath();
-        if(executable===null){
+        if(executable===undefined){
             this.error("Error: can't run silq. You may need to set silq.binaryPath.");
             return;
         }
@@ -140,7 +149,7 @@ export default class SilqRunner{
             this.childProcess.kill();
             this.log("Previous silq process killed.");
         }
-        let childProcessOrUndef = this.trySpawn(executable as string, args, options);
+        let childProcessOrUndef = this.trySpawn(executable, args, options);
         if(doRun){
             this.childProcess = childProcessOrUndef;
             outputChannel.clear();
@@ -151,13 +160,21 @@ export default class SilqRunner{
         let diagnostics: vscode.Diagnostic[] = [];
         if(childProcessOrUndef){
             let childProcess=childProcessOrUndef;
-            childProcess.stderr.on('data',(data: Buffer) => {
+            // spawn() only wires up pipes when stdio is configured for them;
+            // the types reflect that, so handle the absence instead of asserting.
+            let cpStdout = childProcess.stdout, cpStderr = childProcess.stderr;
+            if(cpStdout === null || cpStderr === null){
+                this.error("Error: silq process provided no stdio pipes.");
+                childProcess.kill(); // otherwise it runs on with its output discarded
+                if(doRun) this.childProcess=undefined;
+                return;
+            }
+            cpStderr.on('data',(data: Buffer) => {
                 output += data;
             });
             let first = true;
-            let ended = false;
             if(doRun){
-                childProcess.stdout.on('data',(data: Buffer) => {
+                cpStdout.on('data',(data: Buffer) => {
                     if(first){
                         outputChannel.clear();
                         first=false;
@@ -169,7 +186,7 @@ export default class SilqRunner{
                     outputChannel.show(true);
                 });
             }
-            childProcess.stderr.on('end', () => {
+            cpStderr.on('end', () => {
                 let json=this.tryParse(output);
                 if(!json){
                     if(doRun){
@@ -177,13 +194,22 @@ export default class SilqRunner{
                     }
                     return;
                 }
+                let serverOwns = this.serverOwnsDiagnostics();
+                let sawAny = false; // silq reported something for this file, kept or not
                 json.map((item:any):vscode.Diagnostic|null => {
                     let source = item.source as string;
                     let uri=vscode.Uri.file(source);
                     if(uri.toString()!==textDocument.uri.toString()) return null; // TODO: ok?
+                    sawAny = true;
+                    // The server publishes type errors; it never runs the program,
+                    // so run_error is the one kind it cannot produce and we must.
+                    if(serverOwns && item.severity !== "run_error") return null;
                     let range = new vscode.Range(item.start.line-1, item.start.column, item.end.line-1, item.end.column);
                     let message = item.message as string;
-                    let severity = item.severity === "error" ? vscode.DiagnosticSeverity.Error :
+                    // silq spells runtime failures "run_error" and prefixes them
+                    // "error:" in the CLI; without this they render yellow, and
+                    // under the language server they are the only thing left.
+                    let severity = (item.severity === "error" || item.severity === "run_error") ? vscode.DiagnosticSeverity.Error :
                                    item.severity === "note" ? vscode.DiagnosticSeverity.Hint :
                                    vscode.DiagnosticSeverity.Warning;
                     let diagnostic = new vscode.Diagnostic(range,message,severity);
@@ -205,7 +231,7 @@ export default class SilqRunner{
                         }else{
                             outputChannel.appendLine("\n");
                         }
-                        if(diagnostics.length===0){
+                        if(!sawAny){
                             if(!first){
                                 outputChannel.appendLine("Result for "+textDocument.fileName);
                             }
@@ -216,7 +242,7 @@ export default class SilqRunner{
                         this.diagnosticCollection.set(textDocument.uri, diagnostics);
                         this.childProcess=undefined;
                     };
-                    if(childProcess.stdout.readable) childProcess.stdout.on('end',handleStdoutEnd);
+                    if(cpStdout.readable) cpStdout.on('end',handleStdoutEnd);
                     else handleStdoutEnd();
                 }else{
                     this.diagnosticCollection.set(textDocument.uri, diagnostics);

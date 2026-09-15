@@ -8,9 +8,9 @@
     "homepage": "https://silq.ethz.ch",
     "displayName": "vscode-silq",
     "description": "Adds silq language support for visual studio code.",
-    "version": "0.0.39",
+    "version": "0.1.0",
     "engines": {
-        "vscode": "^1.37.0"
+        "vscode": "^1.82.0"
     },
     "categories": [
         "Programming Languages"
@@ -63,6 +63,11 @@
                     "type": "string",
                     "default": "",
                     "description": "Add additional command line options to invocation of Silq executable."
+                },
+                "silq.useLanguageServer": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Use the silq language server (`silq --lsp`) for diagnostics. Requires a silq build that supports --lsp; turn off to fall back to running the compiler on open/save."
                 }
             }
         },
@@ -97,12 +102,15 @@
     "devDependencies": {
         "@types/glob": "^7.1.1",
         "@types/mocha": "^5.2.6",
-        "@types/node": "^10.12.21",
-        "@types/vscode": "^1.36.0",
+        "@types/node": "^20.19.43",
+        "@types/vscode": "1.82.0",
         "glob": "^7.1.4",
         "mocha": "^6.1.4",
-        "typescript": "^3.3.1",
         "tslint": "^5.12.1",
+        "typescript": "^5.9.3",
         "vscode-test": "^1.0.2"
+    },
+    "dependencies": {
+        "vscode-languageclient": "^9.0.1"
     }
 }
