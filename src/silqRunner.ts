@@ -6,10 +6,23 @@ import ChildProcess = cp.ChildProcess;
 
 import * as vscode from 'vscode';
 import { getSilqBinaryPath } from './silqBinary';
-import { stringify } from 'querystring';
-import { AssertionError } from 'assert';
+import { PositionMap, rangeFromBytes } from './bytePositions';
+import { collectText, guardStream, onText, trySpawn } from './spawn';
+import { parseErrorJson } from './errorJson';
+import { saveThenRun } from './saveThenRun';
+import { parseCommandLineOptions } from './options';
+import { severityFor, shouldCheckDocument } from './diagnostics';
 
 const outputChannel = vscode.window.createOutputChannel("Silq");
+
+// Bridges the vscode-free resolver to vscode's own Range. Every diagnostic
+// position in this file goes through here, so silq's location convention is
+// interpreted in exactly one place.
+function rangeFrom(map: PositionMap, startByte: number, endByte: number): vscode.Range {
+    let r = rangeFromBytes(map, startByte, endByte);
+    return new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character);
+}
+
 export default class SilqRunner{
     // Asked (not cached) before each check: when `silq --lsp` is running it owns
     // type-check diagnostics and this class limits itself to run/trace. If the
@@ -28,9 +41,14 @@ export default class SilqRunner{
     private disableAutoRun=0;
     activate(subscriptions: { dispose(): any; }[], initialCheck: boolean = true) {
         subscriptions.push(this);
-        this.diagnosticCollection = vscode.languages.createDiagnosticCollection();
+        // Named, so the Problems panel shows "silq run" rather than
+        // "_generated_diagnostic_collection_name_#0". Deliberately not the
+        // same name as the language server's, which owns a separate
+        // collection: same name would merge them under one filter entry and
+        // make it impossible to tell which side reported what.
+        this.diagnosticCollection = vscode.languages.createDiagnosticCollection("silq run");
         vscode.workspace.onDidOpenTextDocument(this.checkAll, this, subscriptions);
-        vscode.workspace.onDidSaveTextDocument(this.checkAll, this);
+        vscode.workspace.onDidSaveTextDocument(this.checkAll, this, subscriptions);
         // vscode.workspace.onDidChangeTextDocument(this.checkEvent, this, subscriptions); // TODO
         vscode.workspace.onDidCloseTextDocument((textDocument) => {
                 this.diagnosticCollection.delete(textDocument.uri);
@@ -43,19 +61,26 @@ export default class SilqRunner{
                 if(editorOrUndefined!==undefined){
                     let editor=editorOrUndefined;
                     if(editor.document.isDirty){
-                        self.disableAutoRun+=1;
-                        editor.document.save().then((_)=>{
-                            self.disableAutoRun-=1;
-                            self.perform(editor.document, true, doTrace);
-                        });
+                        saveThenRun(
+                            () => editor.document.save(),
+                            () => self.perform(editor.document, true, doTrace),
+                            {
+                                suspend: () => { self.disableAutoRun+=1; },
+                                resume: () => { self.disableAutoRun-=1; },
+                                onFailed: (reason) => self.error(
+                                    "Error: could not save "+editor.document.fileName+" before running."
+                                    + (reason ? " "+String(reason) : "")),
+                            });
                     }else{
                         self.perform(editor.document, true, doTrace);
                     }
                 }
             }
         };
-        vscode.commands.registerCommand("silq.run",getRunCommand(false));
-        vscode.commands.registerCommand("silq.trace",getRunCommand(true));
+        // Pushed, not just registered: a second activate() in the same host
+        // otherwise fails with "command already exists".
+        subscriptions.push(vscode.commands.registerCommand("silq.run",getRunCommand(false)));
+        subscriptions.push(vscode.commands.registerCommand("silq.trace",getRunCommand(true)));
         // type check all open documents, unless the caller is about to find out
         // whether the language server will take that over - checking here would
         // spawn a compiler per open file only to discard the results (and pop an
@@ -82,7 +107,7 @@ export default class SilqRunner{
         }
         vscode.workspace.textDocuments.forEach((textDocument: vscode.TextDocument)=>{
             if(changed && autoRun && textDocument.uri.toString() == changed.uri.toString()) return this.run(textDocument);
-            else if(!this.serverOwnsDiagnostics()) return this.check(textDocument);
+            else if(!this.serverOwnsDiagnostics() && shouldCheckDocument(textDocument)) return this.check(textDocument);
         }, this);
     }
     private check(textDocument: vscode.TextDocument){
@@ -106,31 +131,23 @@ export default class SilqRunner{
         return getSilqBinaryPath();
     }
     childProcess: cp.ChildProcess|undefined = undefined;
+    // The spawn failure is reported to the channel rather than as a popup:
+    // the caller already shows one when no process comes back, and ENOENT
+    // arrives asynchronously, after that message.
     private trySpawn(command: string, args: string[], options: cp.SpawnOptions):cp.ChildProcess|undefined{
-        try{
-            let childProcess=cp.spawn(command, args, options);
-            if(childProcess.pid){
-                return childProcess;
-            }else{
-                return undefined;
-            }
-        }catch(e){
-            return undefined;
-        }
+        return trySpawn(command, args, options, (err) => {
+            outputChannel.appendLine(`silq could not be started: ${err.message}`);
+            console.error(err);
+        });
     }
-    private tryParse(output: string): any|undefined{
-        let lines = output.split("\n");
-        let result = undefined;
-        try{
-            result = JSON.parse(lines[0]);
-        }catch(e){}
-        if(result) lines.shift();
-        if (lines.length != 0 && !(lines.length == 1 && lines[0] == "")) {
+    private tryParse(output: string): any[]|undefined{
+        let parsed = parseErrorJson(output);
+        if (parsed.extra) {
             outputChannel.appendLine("ERROR:");
-            outputChannel.appendLine(lines.join("\n"));
+            outputChannel.appendLine(parsed.extra);
             outputChannel.show(true);
         }
-        return result;
+        return parsed.diagnostics;
     }
     private perform(textDocument: vscode.TextDocument, doRun: boolean, doTrace: boolean){
         if(textDocument.languageId !== 'silq') return;
@@ -143,7 +160,7 @@ export default class SilqRunner{
         if(doRun) args.push('--run');
         if(doTrace) args.push('--trace');
         let moreArgs=vscode.workspace.getConfiguration("silq").get<string>("commandLineOptions");
-        if(moreArgs) moreArgs.split(" ").forEach((arg) => { args.push(arg); });
+        parseCommandLineOptions(moreArgs).forEach((arg) => { args.push(arg); });
         let options = { cwd: path.dirname(textDocument.fileName) };
         if(doRun&&this.childProcess){
             this.childProcess.kill();
@@ -156,7 +173,6 @@ export default class SilqRunner{
             outputChannel.appendLine("running "+textDocument.fileName+"...");
             //outputChannel.show(true);
         }
-        let output = '';
         let diagnostics: vscode.Diagnostic[] = [];
         if(childProcessOrUndef){
             let childProcess=childProcessOrUndef;
@@ -169,25 +185,29 @@ export default class SilqRunner{
                 if(doRun) this.childProcess=undefined;
                 return;
             }
-            cpStderr.on('data',(data: Buffer) => {
-                output += data;
-            });
+            // Both pipes, not just the one we read: an unhandled 'error' on
+            // either is an uncaught exception in the extension host.
+            let pipeError = (which: string) => (err: NodeJS.ErrnoException) =>
+                outputChannel.appendLine(`silq ${which} stream error: ${err.message}`);
+            guardStream(cpStdout, pipeError('stdout'));
+            guardStream(cpStderr, pipeError('stderr'));
+            let readStderr = collectText(cpStderr);
             let first = true;
             if(doRun){
-                cpStdout.on('data',(data: Buffer) => {
+                onText(cpStdout, (chunk) => {
                     if(first){
                         outputChannel.clear();
                         first=false;
                     }
-                    outputChannel.append(data.toString());
+                    outputChannel.append(chunk);
                     if(this.historyChannel){
-                        this.historyChannel.append(data.toString());
+                        this.historyChannel.append(chunk);
                     }
                     outputChannel.show(true);
                 });
             }
             cpStderr.on('end', () => {
-                let json=this.tryParse(output);
+                let json=this.tryParse(readStderr());
                 if(!json){
                     if(doRun){
                         this.childProcess=undefined;
@@ -196,6 +216,11 @@ export default class SilqRunner{
                 }
                 let serverOwns = this.serverOwnsDiagnostics();
                 let sawAny = false; // silq reported something for this file, kept or not
+                // Positions come from silq's byte offsets, never its columns: the
+                // column is display width with tabs already expanded, so reading it
+                // put runtime errors on the wrong character in any file with a tab
+                // or a multi-byte character. Built once for the whole batch.
+                let positions = new PositionMap(textDocument.getText());
                 json.map((item:any):vscode.Diagnostic|null => {
                     let source = item.source as string;
                     let uri=vscode.Uri.file(source);
@@ -204,18 +229,14 @@ export default class SilqRunner{
                     // The server publishes type errors; it never runs the program,
                     // so run_error is the one kind it cannot produce and we must.
                     if(serverOwns && item.severity !== "run_error") return null;
-                    let range = new vscode.Range(item.start.line-1, item.start.column, item.end.line-1, item.end.column);
+                    let range = rangeFrom(positions, item.start.byte, item.end.byte);
                     let message = item.message as string;
-                    // silq spells runtime failures "run_error" and prefixes them
-                    // "error:" in the CLI; without this they render yellow, and
-                    // under the language server they are the only thing left.
-                    let severity = (item.severity === "error" || item.severity === "run_error") ? vscode.DiagnosticSeverity.Error :
-                                   item.severity === "note" ? vscode.DiagnosticSeverity.Hint :
-                                   vscode.DiagnosticSeverity.Warning;
+                    // Annotated, not cast: the annotation is what makes TypeScript
+                    // check our severity constants against vscode's enum.
+                    let severity: vscode.DiagnosticSeverity = severityFor(item.severity);
                     let diagnostic = new vscode.Diagnostic(range,message,severity);
                     diagnostic.relatedInformation = item.relatedInformation.map((ritem:any)=>{
-                        let source = ritem.source as string;
-                        let range = new vscode.Range(ritem.start.line-1, ritem.start.column, ritem.end.line-1, ritem.end.column);
+                        let range = rangeFrom(positions, ritem.start.byte, ritem.end.byte);
                         let message = ritem.message as string;
                         return new vscode.DiagnosticRelatedInformation(new vscode.Location(textDocument.uri, range), message);
                     });

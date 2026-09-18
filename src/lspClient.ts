@@ -24,6 +24,8 @@ import {
     TransportKind,
 } from 'vscode-languageclient/node';
 import { getSilqBinaryPath } from './silqBinary';
+import { classifyProbe, Probe } from './probe';
+import { parseCommandLineOptions } from './options';
 
 let client: LanguageClient | undefined = undefined;
 let channel: vscode.OutputChannel | undefined = undefined;
@@ -55,22 +57,13 @@ export function disposeChannel() {
 // their own). Starting a client against those produces `unknown option --lsp`,
 // an error popup on every window open, and a restart loop. Asking --help first
 // costs one short-lived process and lets us fall back silently instead.
-type Probe = { ok: true } | { ok: false; reason: string };
-
 async function supportsLsp(command: string): Promise<Probe> {
     return new Promise((resolve) => {
         cp.execFile(command, ['--help'], { timeout: 5000 }, (err, stdout, stderr) => {
-            let text = String(stdout) + String(stderr);
-            if (/--lsp\b/.test(text)) return resolve({ ok: true });
-            // silq prints help to stderr and exits non-zero, so a plain exit
-            // code is expected. A spawn-level failure is not, and blaming the
-            // compiler's age for a missing file or a lost +x bit sends the user
-            // looking in the wrong place.
-            let code = (err as NodeJS.ErrnoException | null)?.code;
-            if (code === 'ENOENT') return resolve({ ok: false, reason: `${command} does not exist` });
-            if (code === 'EACCES') return resolve({ ok: false, reason: `${command} is not executable` });
-            if (code === 'ETIMEDOUT') return resolve({ ok: false, reason: `${command} did not respond to --help` });
-            resolve({ ok: false, reason: `${command} does not support --lsp (update silq, or point silq.binaryPath at a newer build)` });
+            // The whole error, not just its code: a `timeout` kill leaves the
+            // code null and reports itself through `killed`/`signal`.
+            let e = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string }) | null;
+            resolve(classifyProbe(command, String(stdout) + String(stderr), e ?? undefined));
         });
     });
 }
@@ -79,6 +72,10 @@ async function supportsLsp(command: string): Promise<Probe> {
 // compile-on-save fallback in charge, so the user is never left with no
 // diagnostics at all.
 export async function startLanguageClient(): Promise<boolean> {
+    // Clear the latch a previous stopLanguageClient() set. Left true, every
+    // later start would stop the client it had just started and report failure,
+    // silently disabling the server for the rest of the host's life.
+    cancelled = false;
     let command = getSilqBinaryPath();
     if (command === undefined) {
         log("Cannot locate the silq binary; set silq.binaryPath. Falling back to checking on open/save.");
@@ -93,7 +90,7 @@ export async function startLanguageClient(): Promise<boolean> {
     // the squiggles you get while typing disagree with the ones F5 produces.
     let args = ['--lsp'];
     let extra = vscode.workspace.getConfiguration("silq").get<string>("commandLineOptions");
-    if (extra) extra.split(" ").filter((a) => a.length).forEach((a) => args.push(a));
+    parseCommandLineOptions(extra).forEach((a) => args.push(a));
     let serverOptions: ServerOptions = {
         run: { command, args, transport: TransportKind.stdio },
         debug: { command, args, transport: TransportKind.stdio },
@@ -104,6 +101,9 @@ export async function startLanguageClient(): Promise<boolean> {
         // stands down whenever the server is running.
         documentSelector: [{ scheme: 'file', language: 'silq' }, { scheme: 'untitled', language: 'silq' }],
         outputChannel: getChannel(),
+        // Without this the client generates a name too, so both sides show up in
+        // the Problems panel as "_generated_diagnostic_collection_name_#N".
+        diagnosticCollectionName: 'silq',
         errorHandler: {
             error: (err, _msg, count) => {
                 log(`language server error: ${String(err)}`);

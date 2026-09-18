@@ -16,8 +16,7 @@
         "Programming Languages"
     ],
     "activationEvents": [
-        "onLanguage:silq",
-        "onCommand:silq.activate"
+        "onLanguage:silq"
     ],
     "main": "./out/extension.js",
     "contributes": {
@@ -75,6 +74,10 @@
             {
                 "command": "silq.run",
                 "title": "Run Silq file in focus"
+            },
+            {
+                "command": "silq.trace",
+                "title": "Trace Silq file in focus"
             }
         ],
         "keybindings": [
@@ -97,7 +100,8 @@
         "compile": "tsc -p ./",
         "watch": "tsc -watch -p ./",
         "pretest": "npm run compile",
-        "test": "node ./out/test/runTest.js"
+        "test": "node ./out/test/runTest.js",
+        "test:unit": "npm run compile && mocha --ui tdd out/test/**/*.test.js"
     },
     "devDependencies": {
         "@types/glob": "^7.1.1",
