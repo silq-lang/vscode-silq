@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { saveThenRun, SaveThenRunHooks } from '../saveThenRun';
+import { saveThenRun, SaveThenRunHooks, documentsToSave, saveAll } from '../saveThenRun';
 
 function recorder() {
     const events: string[] = [];
@@ -68,5 +68,60 @@ suite('saveThenRun', () => {
             () => {}, r.hooks);
         assert.strictEqual(depthDuringSave, 1, 'auto-run must stay suspended across the save');
         assert.strictEqual(r.depth(), 0);
+    });
+});
+
+suite('documentsToSave', () => {
+    const doc = (name: string, languageId: string, isDirty: boolean, isUntitled = false) =>
+        ({ name, languageId, isDirty, isUntitled });
+
+    test('every modified silq document is saved, not just the active one', () => {
+        // The language server checks an import against its unsaved buffer, so
+        // running with only the active file saved would run a stale helper.
+        const main = doc('05-bv.slq', 'silq', false);
+        const helper = doc('helpers.slq', 'silq', true);
+        assert.deepStrictEqual(documentsToSave(main, [main, helper]).map((d) => d.name), ['helpers.slq']);
+    });
+
+    test('clean documents and other languages are left alone', () => {
+        const main = doc('a.slq', 'silq', true);
+        const clean = doc('b.slq', 'silq', false);
+        const notes = doc('notes.md', 'markdown', true);
+        assert.deepStrictEqual(documentsToSave(main, [main, clean, notes]).map((d) => d.name), ['a.slq']);
+    });
+
+    test('an untitled document is saved only when it is the one being run', () => {
+        // Nothing can import a file with no path, and saving one opens a dialog.
+        const main = doc('Untitled-1', 'silq', true, true);
+        const other = doc('Untitled-2', 'silq', true, true);
+        assert.deepStrictEqual(documentsToSave(main, [main, other]).map((d) => d.name), ['Untitled-1']);
+    });
+
+    test('nothing to save when nothing is modified', () => {
+        const main = doc('a.slq', 'silq', false);
+        assert.strictEqual(documentsToSave(main, [main]).length, 0);
+    });
+
+    test('the active document is saved even when it is not in the open list', () => {
+        const main = doc('a.slq', 'silq', true);
+        assert.deepStrictEqual(documentsToSave(main, []).map((d) => d.name), ['a.slq']);
+    });
+});
+
+suite('saveAll', () => {
+    test('succeeds only if every save does', async () => {
+        assert.strictEqual(await saveAll([{ save: async () => true }, { save: async () => true }]), true);
+        assert.strictEqual(await saveAll([{ save: async () => true }, { save: async () => false }]), false);
+    });
+
+    test('a rejected save rejects, so saveThenRun reports it and does not run', async () => {
+        let ran = false;
+        const failures: unknown[] = [];
+        await saveThenRun(
+            () => saveAll([{ save: async () => true }, { save: () => Promise.reject(new Error('read-only')) }]),
+            () => { ran = true; },
+            { suspend: () => {}, resume: () => {}, onFailed: (r) => { failures.push(r); } });
+        assert.strictEqual(ran, false);
+        assert.match(String(failures[0]), /read-only/);
     });
 });

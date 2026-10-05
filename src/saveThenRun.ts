@@ -43,3 +43,29 @@ export async function saveThenRun(
     }
     run();
 }
+
+// The documents to save before running `active`: every modified Silq document,
+// not just the one being run. The language server checks an import against its
+// open buffer, so an unsaved helper would otherwise be squiggled one way and run
+// another - from the stale copy on disk.
+//
+// An untitled document has no path, so nothing can import it: only the active
+// one is saved (which asks for a name, as running it always has).
+export interface SaveCandidate {
+    languageId: string;
+    isDirty: boolean;
+    isUntitled: boolean;
+}
+
+export function documentsToSave<D extends SaveCandidate>(active: D, open: readonly D[]): D[] {
+    const result = open.filter((d) => d.languageId === 'silq' && d.isDirty && (!d.isUntitled || d === active));
+    if (active.isDirty && !result.includes(active)) result.push(active);
+    return result;
+}
+
+// Save them all, succeeding only if every save does. Rejections propagate, so
+// saveThenRun reports them the same way as a single failed save.
+export async function saveAll(docs: readonly { save(): PromiseLike<boolean> }[]): Promise<boolean> {
+    const saved = await Promise.all(docs.map((d) => d.save()));
+    return saved.every((ok) => ok);
+}

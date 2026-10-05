@@ -9,7 +9,7 @@ import { getSilqBinaryPath } from './silqBinary';
 import { PositionMap, rangeFromBytes } from './bytePositions';
 import { collectText, guardStream, onText, trySpawn } from './spawn';
 import { parseErrorJson } from './errorJson';
-import { saveThenRun } from './saveThenRun';
+import { saveThenRun, documentsToSave, saveAll } from './saveThenRun';
 import { parseCommandLineOptions } from './options';
 import { severityFor, shouldCheckDocument } from './diagnostics';
 
@@ -60,15 +60,16 @@ export default class SilqRunner{
                 let editorOrUndefined=vscode.window.activeTextEditor;
                 if(editorOrUndefined!==undefined){
                     let editor=editorOrUndefined;
-                    if(editor.document.isDirty){
+                    let toSave=documentsToSave(editor.document, vscode.workspace.textDocuments);
+                    if(toSave.length){
                         saveThenRun(
-                            () => editor.document.save(),
+                            () => saveAll(toSave),
                             () => self.perform(editor.document, true, doTrace),
                             {
                                 suspend: () => { self.disableAutoRun+=1; },
                                 resume: () => { self.disableAutoRun-=1; },
                                 onFailed: (reason) => self.error(
-                                    "Error: could not save "+editor.document.fileName+" before running."
+                                    "Error: could not save "+toSave.map((d) => d.fileName).join(", ")+" before running."
                                     + (reason ? " "+String(reason) : "")),
                             });
                     }else{
