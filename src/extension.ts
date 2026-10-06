@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import SilqRunner from './silqRunner';
-import { isLanguageServerRunning, log, onServerRunning, startLanguageClient, stopLanguageClient } from './lspClient';
+import { isLanguageServerRunning, log, startLanguageClient, stopLanguageClient } from './lspClient';
 import { setExtensionPath } from './silqBinary';
 
 export function activate(context: vscode.ExtensionContext) {
@@ -24,14 +24,12 @@ export function activate(context: vscode.ExtensionContext) {
 
 	if (useLsp) {
 		let fallBack = () => runner.checkAllNow();
-		startLanguageClient().then((started) => {
+		startLanguageClient(fallBack).then((started) => {
 			if (!started) return fallBack();
-			// Drop anything the fallback published before the server took over -
-			// and again after every restart, since a restarting client keeps its
-			// own diagnostics while the runner is briefly back in charge.
+			// Drop anything the fallback published before the server took over.
+			// The client never restarts the server (it falls back instead), so
+			// this happens once.
 			runner.clearDiagnostics();
-			let sub = onServerRunning(() => runner.clearDiagnostics());
-			if (sub) context.subscriptions.push(sub);
 		}).catch((e) => {
 			log("Failed to start the language server: " + String(e));
 			fallBack();
@@ -41,11 +39,12 @@ export function activate(context: vscode.ExtensionContext) {
 	// These are read once, at startup; say so rather than leaving the user to
 	// wonder why toggling them changed nothing.
 	context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
-		// commandLineOptions is deliberately absent: the runner re-reads it on
-		// every invocation, so it already takes effect without a reload. Only
-		// the two that are read once at startup are worth prompting about.
+		// The runner re-reads commandLineOptions on every invocation, but the
+		// language server gets them in its argv once, at startup. While it runs,
+		// a change would leave F5 and the live squiggles on different flags.
 		if (!e.affectsConfiguration("silq.useLanguageServer")
-			&& !e.affectsConfiguration("silq.binaryPath")) return;
+			&& !e.affectsConfiguration("silq.binaryPath")
+			&& !(e.affectsConfiguration("silq.commandLineOptions") && isLanguageServerRunning())) return;
 		vscode.window.showInformationMessage(
 			"Silq: reload the window for the new setting to take effect.", "Reload Window",
 		).then((choice) => {

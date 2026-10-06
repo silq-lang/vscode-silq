@@ -62,21 +62,46 @@ export class PositionMap {
         while (i < this.bytes.length && (this.bytes[i] & 0xc0) === 0x80) { i++; }
         return i;
     }
+
+    // The start of the character just before `byteOffset`.
+    prevCharBoundary(byteOffset: number): number {
+        let i = byteOffset <= 0 ? 0 : byteOffset - 1;
+        while (i > 0 && (this.bytes[i] & 0xc0) === 0x80) { i--; }
+        return i;
+    }
+
+    get byteLength(): number { return this.bytes.length; }
+
+    byteAt(offset: number): number { return this.bytes[offset]; }
 }
 
 // The one range policy, shared with lsp.d and the IDE: never invert, and never
 // emit a zero-width range, because an editor draws nothing useful for one.
 //
-// Both halves are guards, not workarounds for something silq is known to do:
-// LocationInfo sets endByte = startByte + rep.length, so the end can never
-// precede the start and equals it only for a zero-length slice, which silq
-// reports as a missing location instead. The `-1` end column is a separate
-// artifact of a display-width subtraction and has no byte-space equivalent.
+// Clamp first, then widen. The end-of-file token sits in the NUL padding past
+// the text, so "expected ';'" on an unfinished last line arrives with both ends
+// beyond the text and clamps to one point. With nothing left to widen into
+// there, the range falls back onto the last visible character. Only a document
+// with no visible character at all still gets a zero-width range.
 export function rangeFromBytes(
     map: PositionMap,
     startByte: number,
     endByte: number,
 ): { start: Pos; end: Pos } {
-    const end = endByte > startByte ? endByte : map.nextCharBoundary(startByte);
-    return { start: map.at(startByte), end: map.at(end) };
+    const len = map.byteLength;
+    const clamp = (b: number) => (Number.isFinite(b) && b > 0 ? Math.min(Math.floor(b), len) : 0);
+    let s = clamp(startByte), e = clamp(endByte);
+    if (e <= s) {
+        e = map.nextCharBoundary(s);
+        if (e > len) {
+            e = s = len;
+            for (let i = len; i > 0;) {
+                const p = map.prevCharBoundary(i);
+                const c = map.byteAt(p);
+                if (c !== 0x20 && c !== 0x09 && c !== 0x0d && c !== 0x0a) { s = p; e = i; break; }
+                i = p;
+            }
+        }
+    }
+    return { start: map.at(s), end: map.at(e) };
 }

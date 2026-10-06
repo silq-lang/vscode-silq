@@ -1,6 +1,7 @@
 'use strict';
 
 import * as path from 'path';
+import * as fs from 'fs';
 import * as cp from 'child_process';
 import ChildProcess = cp.ChildProcess;
 
@@ -48,6 +49,13 @@ export default class SilqRunner{
         // make it impossible to tell which side reported what.
         this.diagnosticCollection = vscode.languages.createDiagnosticCollection("silq run");
         vscode.workspace.onDidOpenTextDocument(this.checkAll, this, subscriptions);
+        // While the server owns type errors, this collection holds only what a
+        // run reported. That describes the text as it was when it ran, and no
+        // check replaces it, so the first edit drops it rather than leaving it
+        // on a line that has since moved.
+        vscode.workspace.onDidChangeTextDocument((e) => {
+            if(e.contentChanges.length && this.serverOwnsDiagnostics()) this.diagnosticCollection.delete(e.document.uri);
+        }, null, subscriptions);
         vscode.workspace.onDidSaveTextDocument(this.checkAll, this, subscriptions);
         // vscode.workspace.onDidChangeTextDocument(this.checkEvent, this, subscriptions); // TODO
         vscode.workspace.onDidCloseTextDocument((textDocument) => {
@@ -167,6 +175,11 @@ export default class SilqRunner{
             this.childProcess.kill();
             this.log("Previous silq process killed.");
         }
+        // What silq is about to read: it was saved just before this, if it was
+        // modified. Its byte offsets describe this text, not whatever the
+        // buffer holds when a long run finishes.
+        let textAtSpawn = textDocument.getText();
+        let versionAtSpawn = textDocument.version;
         let childProcessOrUndef = this.trySpawn(executable, args, options);
         if(doRun){
             this.childProcess = childProcessOrUndef;
@@ -221,7 +234,25 @@ export default class SilqRunner{
                 // column is display width with tabs already expanded, so reading it
                 // put runtime errors on the wrong character in any file with a tab
                 // or a multi-byte character. Built once for the whole batch.
-                let positions = new PositionMap(textDocument.getText());
+                let positions = new PositionMap(textAtSpawn);
+                // A note can sit in another file (an import). Its offsets are into
+                // that file's text, so they are mapped through it: the open buffer
+                // if there is one, else the file on disk. A note in something that
+                // is not a file (the built-in prelude) has nowhere to point.
+                let otherFiles = new Map<string, PositionMap|null>();
+                let positionsIn = (source: string): {uri: vscode.Uri, map: PositionMap}|null => {
+                    let file = path.resolve(options.cwd, source);
+                    let uri = vscode.Uri.file(file);
+                    if(uri.toString() === textDocument.uri.toString()) return {uri, map: positions};
+                    if(!otherFiles.has(file)){
+                        let open = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+                        let text: string|null = null;
+                        try { text = open ? open.getText() : fs.readFileSync(file, 'utf8'); } catch { /* not a file */ }
+                        otherFiles.set(file, text === null ? null : new PositionMap(text));
+                    }
+                    let map = otherFiles.get(file);
+                    return map ? {uri, map} : null;
+                };
                 json.map((item:any):vscode.Diagnostic|null => {
                     let source = item.source as string;
                     let uri=vscode.Uri.file(source);
@@ -236,16 +267,25 @@ export default class SilqRunner{
                     // check our severity constants against vscode's enum.
                     let severity: vscode.DiagnosticSeverity = severityFor(item.severity);
                     let diagnostic = new vscode.Diagnostic(range,message,severity);
-                    diagnostic.relatedInformation = item.relatedInformation.map((ritem:any)=>{
-                        let range = rangeFrom(positions, ritem.start.byte, ritem.end.byte);
-                        let message = ritem.message as string;
-                        return new vscode.DiagnosticRelatedInformation(new vscode.Location(textDocument.uri, range), message);
-                    });
+                    diagnostic.relatedInformation = [];
+                    for(let ritem of item.relatedInformation){
+                        let at = positionsIn(ritem.source as string);
+                        if(!at) continue;
+                        let range = rangeFrom(at.map, ritem.start.byte, ritem.end.byte);
+                        diagnostic.relatedInformation.push(new vscode.DiagnosticRelatedInformation(
+                            new vscode.Location(at.uri, range), ritem.message as string));
+                    }
                     return diagnostic;
                 }).forEach((diagnostic: vscode.Diagnostic|null) => {
                     if(diagnostic === null) return;
                     diagnostics.push(diagnostic);
                 });
+                // The positions describe the text silq was given. If the document
+                // has been edited since, they would land on whatever is there
+                // now, so they are not shown; the output channel still has them.
+                let setIfUnchanged = () => {
+                    if(textDocument.version === versionAtSpawn) this.diagnosticCollection.set(textDocument.uri, diagnostics);
+                };
                 if(doRun){
                     let handleStdoutEnd=()=>{
                         if(first){
@@ -261,13 +301,13 @@ export default class SilqRunner{
                             outputChannel.appendLine("Errors in "+textDocument.fileName+" (see \"problems\" window)");
                         }
                         first=false;
-                        this.diagnosticCollection.set(textDocument.uri, diagnostics);
+                        setIfUnchanged();
                         this.childProcess=undefined;
                     };
                     if(cpStdout.readable) cpStdout.on('end',handleStdoutEnd);
                     else handleStdoutEnd();
                 }else{
-                    this.diagnosticCollection.set(textDocument.uri, diagnostics);
+                    setIfUnchanged();
                 }
             });
         }else{

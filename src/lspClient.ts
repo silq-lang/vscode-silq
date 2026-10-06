@@ -32,6 +32,14 @@ let channel: vscode.OutputChannel | undefined = undefined;
 // Set while a start is in flight, so a deactivate that lands mid-start can tell
 // the starter to throw the client away instead of leaving it running.
 let cancelled = false;
+// Set when the server goes away on its own. The client's state can still read
+// Running inside its `closed` handler, so this, not the state, is what tells
+// the runner to take over at once.
+let stoppedUnexpectedly = false;
+// Set once start() has succeeded. A server that dies while starting makes
+// start() fail, and the caller falls back for that; running the fallback from
+// `closed` as well would compile every open file twice.
+let started = false;
 
 // One channel for our own messages and the client's own logging: giving the
 // client `outputChannelName` too would create a second channel with the same
@@ -71,11 +79,18 @@ async function supportsLsp(command: string): Promise<Probe> {
 // Returns true if the server started. False means the caller should leave the
 // compile-on-save fallback in charge, so the user is never left with no
 // diagnostics at all.
-export async function startLanguageClient(): Promise<boolean> {
+//
+// `onStopped` runs if the server later dies. The client clears every diagnostic
+// it published when that happens, so the caller must put the fallback's back
+// straight away: waiting for the next open or save leaves broken files looking
+// clean in the meantime.
+export async function startLanguageClient(onStopped: () => void = () => {}): Promise<boolean> {
     // Clear the latch a previous stopLanguageClient() set. Left true, every
     // later start would stop the client it had just started and report failure,
     // silently disabling the server for the rest of the host's life.
     cancelled = false;
+    stoppedUnexpectedly = false;
+    started = false;
     let command = getSilqBinaryPath();
     if (command === undefined) {
         log("Cannot locate the silq binary; set silq.binaryPath. Falling back to checking on open/save.");
@@ -113,6 +128,10 @@ export async function startLanguageClient(): Promise<boolean> {
                 // The default handler pops "crashed 5 times" at the user; keep
                 // it in the channel and let the compile-on-save fallback resume.
                 log("language server stopped; falling back to checking on open/save.");
+                if (!cancelled && started) {
+                    stoppedUnexpectedly = true;
+                    onStopped();
+                }
                 return { action: CloseAction.DoNotRestart, handled: true };
             },
         },
@@ -136,6 +155,7 @@ export async function startLanguageClient(): Promise<boolean> {
         return false;
     }
     client = c;
+    started = true;
     return true;
 }
 
@@ -143,7 +163,7 @@ export async function startLanguageClient(): Promise<boolean> {
 // the compile-on-save fallback has to take over again, otherwise diagnostics
 // just stop appearing with no indication why.
 export function isLanguageServerRunning(): boolean {
-    return client !== undefined && client.state === State.Running;
+    return client !== undefined && !stoppedUnexpectedly && client.state === State.Running;
 }
 
 export async function stopLanguageClient(): Promise<void> {
@@ -155,11 +175,4 @@ export async function stopLanguageClient(): Promise<void> {
     // deactivation failure while leaving the silq process alive.
     if (c) { try { await c.stop(); } catch { try { await c.dispose(); } catch { /* ignore */ } } }
     disposeChannel();
-}
-
-// Notifies when the server becomes Running, so the caller can drop diagnostics
-// published by the fallback - including after a crash and restart, not just at
-// startup.
-export function onServerRunning(listener: () => void): vscode.Disposable | undefined {
-    return client?.onDidChangeState((e) => { if (e.newState === State.Running) listener(); });
 }

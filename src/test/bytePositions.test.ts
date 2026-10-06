@@ -106,4 +106,37 @@ suite('rangeFromBytes', () => {
             end: { line: 1, character: 19 },
         });
     });
+
+    test('an end-of-file location falls back onto the last visible character', () => {
+        // The EOF token sits in the padding past the text: "expected ';'" on an
+        // unfinished last line. Widening after clamping would leave it zero-width.
+        const map = new PositionMap('def main(){\n  x := 1');
+        assert.deepStrictEqual(rangeFromBytes(map, 21, 22), {
+            start: { line: 1, character: 7 },
+            end: { line: 1, character: 8 },
+        });
+    });
+
+    test('trailing whitespace is stepped over to the last visible character', () => {
+        const map = new PositionMap('x := 1\n  \n');
+        assert.deepStrictEqual(rangeFromBytes(map, 99, 99), {
+            start: { line: 0, character: 5 },
+            end: { line: 0, character: 6 },
+        });
+    });
+
+    test('a last character that is astral is covered whole', () => {
+        const map = new PositionMap('x := 0:\u{1D539}');
+        assert.deepStrictEqual(rangeFromBytes(map, 11, 11), {
+            start: { line: 0, character: 7 },
+            end: { line: 0, character: 9 },
+        });
+    });
+
+    test('an empty document is the one case left zero-width', () => {
+        assert.deepStrictEqual(rangeFromBytes(new PositionMap(''), 0, 0), {
+            start: { line: 0, character: 0 },
+            end: { line: 0, character: 0 },
+        });
+    });
 });
